@@ -93,14 +93,24 @@ def extract(engine, last_run=None, config=None):
     }
 
 
-def transform(data_dict, config):
+def transform(data_dict, config=None):
+
+    # default config for tests
+    if config is None:
+        config = {
+            "pipeline": "customer",
+            "filters": {"exclude_status": "cancelled", "max_quantity": 100},
+        }
 
     if config["pipeline"] == "product":
         df = data_dict["order_items"].merge(data_dict["products"], on="product_id")
 
         summary = (
             df.groupby("product_id")
-            .agg(total_quantity=("quantity", "sum"), avg_quantity=("quantity", "mean"))
+            .agg(
+                total_quantity=("quantity", "sum"),
+                avg_quantity=("quantity", "mean"),
+            )
             .reset_index()
         )
 
@@ -120,6 +130,9 @@ def transform(data_dict, config):
     df = df[df["status"] != config["filters"]["exclude_status"]]
     df = df[df["quantity"] <= config["filters"]["max_quantity"]]
 
+    if df.empty:
+        return pd.DataFrame()
+
     total_orders = df.groupby("customer_id")["order_id"].nunique()
     total_revenue = df.groupby("customer_id")["line_total"].sum()
     avg_order_value = total_revenue / total_orders
@@ -127,6 +140,7 @@ def transform(data_dict, config):
     category_rev = (
         df.groupby(["customer_id", "category"])["line_total"].sum().reset_index()
     )
+
     top_category = (
         category_rev.sort_values(["customer_id", "line_total"], ascending=[True, False])
         .drop_duplicates("customer_id")
@@ -148,12 +162,17 @@ def transform(data_dict, config):
 
     mean_rev = summary["total_revenue"].mean()
     std_rev = summary["total_revenue"].std()
+
     summary["is_outlier"] = summary["total_revenue"] > (mean_rev + 3 * std_rev)
 
     return summary
 
 
-def validate(df, config):
+def validate(df, config=None):
+
+    if config is None:
+        config = {"pipeline": "customer"}
+
     checks = {}
 
     if config["pipeline"] == "customer":
@@ -217,7 +236,7 @@ def load(df, engine, config):
 
 def main():
 
-    config = load_config("config_product.json")
+    config = load_config("config.json")  # or config_product.json
 
     engine = create_engine(
         os.getenv(
