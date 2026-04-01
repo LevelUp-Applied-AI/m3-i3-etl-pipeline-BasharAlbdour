@@ -1,0 +1,17 @@
+{
+    "pipeline": "customer",
+    "tables": {
+        "customers": "customers",
+        "products": "products",
+        "orders": "orders",
+        "order_items": "order_items"
+    },
+    "filters": {
+        "exclude_status": "cancelled",
+        "max_quantity": 100
+    },
+    "output": {
+        "table": "customer_analytics",
+        "csv": "output/customer_analytics.csv"
+    }
+}
