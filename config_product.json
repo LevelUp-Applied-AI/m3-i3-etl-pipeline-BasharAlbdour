@@ -1,0 +1,13 @@
+{
+    "pipeline": "product",
+    "tables": {
+        "products": "products",
+        "order_items": "order_items",
+        "customers": "customers",
+        "orders": "orders"
+    },
+    "output": {
+        "table": "product_analytics",
+        "csv": "output/product_analytics.csv"
+    }
+}

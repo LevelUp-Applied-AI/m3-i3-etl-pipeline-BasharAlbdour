@@ -1,0 +1,13 @@
+{
+    "total_records": 30,
+    "checks": {
+        "no_null_product_id": true,
+        "no_duplicates": true,
+        "positive_quantity": true,
+        "not_empty": true
+    },
+    "checks_passed": 4,
+    "checks_failed": 0,
+    "outliers": [],
+    "timestamp": "2026-04-01T15:58:36.484008"
+}

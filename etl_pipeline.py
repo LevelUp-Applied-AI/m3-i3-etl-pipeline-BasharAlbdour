@@ -7,22 +7,84 @@ validates data quality, and loads results to a database table and CSV file.
 from sqlalchemy import create_engine
 import pandas as pd
 import os
+import json
+from datetime import datetime
+import logging
+
+logging.basicConfig(
+    level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s"
+)
 
 
-def extract(engine):
-    """Extract all source tables from PostgreSQL into DataFrames.
+def load_config(path="config.json"):
+    default_config = {
+        "pipeline": "customer",
+        "tables": {
+            "customers": "customers",
+            "products": "products",
+            "orders": "orders",
+            "order_items": "order_items",
+        },
+        "filters": {"exclude_status": "cancelled", "max_quantity": 100},
+        "output": {
+            "table": "customer_analytics",
+            "csv": "output/customer_analytics.csv",
+        },
+    }
 
-    Args:
-        engine: SQLAlchemy engine connected to the amman_market database
+    if not os.path.exists(path):
+        with open(path, "w") as f:
+            json.dump(default_config, f, indent=4)
+        return default_config
 
-    Returns:
-        dict: {"customers": df, "products": df, "orders": df, "order_items": df}
-    """
-    # TODO: Implement extraction
-    customers = pd.read_sql("SELECT * FROM customers", engine)
-    products = pd.read_sql("SELECT * FROM products", engine)
-    orders = pd.read_sql("SELECT * FROM orders", engine)
-    order_items = pd.read_sql("SELECT * FROM order_items", engine)
+    with open(path) as f:
+        return json.load(f)
+
+
+def get_last_run(engine):
+    try:
+        df = pd.read_sql(
+            "SELECT MAX(end_time) AS last_run FROM etl_metadata WHERE status='success'",
+            engine,
+        )
+        return df["last_run"][0]
+    except:
+        return None
+
+
+def log_run(engine, start_time, end_time, rows, status):
+    try:
+        df = pd.DataFrame(
+            [
+                {
+                    "start_time": start_time,
+                    "end_time": end_time,
+                    "rows_processed": rows,
+                    "status": status,
+                }
+            ]
+        )
+        df.to_sql("etl_metadata", engine, if_exists="append", index=False)
+    except:
+        logging.warning("Could not log metadata")
+
+
+def extract(engine, last_run=None, config=None):
+    customers = pd.read_sql(f"SELECT * FROM {config['tables']['customers']}", engine)
+    products = pd.read_sql(f"SELECT * FROM {config['tables']['products']}", engine)
+
+    if last_run:
+        orders = pd.read_sql(
+            f"SELECT * FROM {config['tables']['orders']} WHERE order_date > '{last_run}'",
+            engine,
+        )
+    else:
+        orders = pd.read_sql(f"SELECT * FROM {config['tables']['orders']}", engine)
+
+    order_items = pd.read_sql(
+        f"SELECT * FROM {config['tables']['order_items']}", engine
+    )
+
     return {
         "customers": customers,
         "products": products,
@@ -31,46 +93,46 @@ def extract(engine):
     }
 
 
-def transform(data_dict):
-    """Transform raw data into customer-level analytics summary.
+def transform(data_dict, config=None):
 
-    Steps:
-    1. Join orders with order_items and products
-    2. Compute line_total (quantity * unit_price)
-    3. Filter out cancelled orders (status = 'cancelled')
-    4. Filter out suspicious quantities (quantity > 100)
-    5. Aggregate to customer level: total_orders, total_revenue,
-       avg_order_value, top_category
+    # default config for tests
+    if config is None:
+        config = {
+            "pipeline": "customer",
+            "filters": {"exclude_status": "cancelled", "max_quantity": 100},
+        }
 
-    Args:
-        data_dict: dict of DataFrames from extract()
+    if config["pipeline"] == "product":
+        df = data_dict["order_items"].merge(data_dict["products"], on="product_id")
 
-    Returns:
-        DataFrame: customer-level summary with columns:
-            customer_id, customer_name, city, total_orders,
-            total_revenue, avg_order_value, top_category
-    """
-    # TODO: Implement transformation
+        summary = (
+            df.groupby("product_id")
+            .agg(
+                total_quantity=("quantity", "sum"),
+                avg_quantity=("quantity", "mean"),
+            )
+            .reset_index()
+        )
+
+        return summary
 
     customers = data_dict["customers"]
     products = data_dict["products"]
     orders = data_dict["orders"]
     order_items = data_dict["order_items"]
-    ##JOINING
+
     df = orders.merge(order_items, on="order_id")
     df = df.merge(products, on="product_id")
     df = df.merge(customers, on="customer_id")
 
-    ##LINE TOTAL CALC.
     df["line_total"] = df["quantity"] * df["unit_price"]
 
-    ##FILTER CANCELLED
-    df = df[df["status"] != "cancelled"]
+    df = df[df["status"] != config["filters"]["exclude_status"]]
+    df = df[df["quantity"] <= config["filters"]["max_quantity"]]
 
-    ##FILTER SUSPICIOUS
-    df = df[df["quantity"] <= 100]
+    if df.empty:
+        return pd.DataFrame()
 
-    ##AGGREGATION
     total_orders = df.groupby("customer_id")["order_id"].nunique()
     total_revenue = df.groupby("customer_id")["line_total"].sum()
     avg_order_value = total_revenue / total_orders
@@ -78,13 +140,13 @@ def transform(data_dict):
     category_rev = (
         df.groupby(["customer_id", "category"])["line_total"].sum().reset_index()
     )
+
     top_category = (
         category_rev.sort_values(["customer_id", "line_total"], ascending=[True, False])
         .drop_duplicates("customer_id")
         .set_index("customer_id")["category"]
     )
 
-    ##SUMMARY
     summary = pd.DataFrame(
         {
             "total_orders": total_orders,
@@ -97,72 +159,84 @@ def transform(data_dict):
     summary = summary.merge(
         customers[["customer_id", "customer_name", "city"]], on="customer_id"
     )
-    summary.rename(columns={"name": "customer_name"}, inplace=True)
+
+    mean_rev = summary["total_revenue"].mean()
+    std_rev = summary["total_revenue"].std()
+
+    summary["is_outlier"] = summary["total_revenue"] > (mean_rev + 3 * std_rev)
 
     return summary
 
 
-def validate(df):
-    """Run data quality checks on the transformed DataFrame.
+def validate(df, config=None):
 
-    Checks:
-    - No nulls in customer_id or customer_name
-    - total_revenue > 0 for all customers
-    - No duplicate customer_ids
-    - total_orders > 0 for all customers
+    if config is None:
+        config = {"pipeline": "customer"}
 
-    Args:
-        df: transformed customer summary DataFrame
-
-    Returns:
-        dict: {check_name: bool} for each check
-
-    Raises:
-        ValueError: if any critical check fails
-    """
-    # TODO: Implement validation
     checks = {}
 
-    checks["no_null_ids_names"] = (
-        df["customer_id"].isna().sum() == 0 and df["customer_name"].isna().sum() == 0
-    )
+    if config["pipeline"] == "customer":
+        checks["no_null_ids_names"] = (
+            df["customer_id"].isna().sum() == 0
+            and df["customer_name"].isna().sum() == 0
+        )
 
-    checks["positive_revenue"] = (df["total_revenue"] > 0).all()
-    checks["no_duplicates"] = df["customer_id"].is_unique
-    checks["positive_orders"] = (df["total_orders"] > 0).all()
+        checks["positive_revenue"] = (df["total_revenue"] > 0).all()
+        checks["no_duplicates"] = df["customer_id"].is_unique
+        checks["positive_orders"] = (df["total_orders"] > 0).all()
+
+    elif config["pipeline"] == "product":
+        checks["no_null_product_id"] = df["product_id"].isna().sum() == 0
+        checks["no_duplicates"] = df["product_id"].is_unique
+        checks["positive_quantity"] = (df["total_quantity"] >= 0).all()
+
+    checks["not_empty"] = len(df) > 0
 
     for check, passed in checks.items():
-        status = "PASS" if passed else "FAIL"
-        print(f"  [{status}] {check}")
+        logging.info(f"[{'PASS' if passed else 'FAIL'}] {check}")
 
-    if not all(checks.values()):
+    if not all(v for k, v in checks.items() if k != "not_empty"):
         raise ValueError("Data quality checks failed")
 
     return checks
 
 
-def load(df, engine, csv_path):
-    """Load customer summary to PostgreSQL table and CSV file.
+def generate_quality_report(df, checks):
+    clean_checks = {k: bool(v) for k, v in checks.items()}
 
-    Args:
-        df: validated customer summary DataFrame
-        engine: SQLAlchemy engine
-        csv_path: path for CSV output
-    """
-    # TODO: Implement loading
+    report = {
+        "total_records": int(len(df)),
+        "checks": clean_checks,
+        "checks_passed": int(sum(clean_checks.values())),
+        "checks_failed": int(len(clean_checks) - sum(clean_checks.values())),
+        "outliers": (
+            df[df.get("is_outlier", False)][["customer_id", "total_revenue"]].to_dict(
+                orient="records"
+            )
+            if "is_outlier" in df
+            else []
+        ),
+        "timestamp": datetime.now().isoformat(),
+    }
 
-    df.to_sql("customer_analytics", engine, if_exists="replace", index=False)
+    os.makedirs("output", exist_ok=True)
 
-    os.makedirs(os.path.dirname(csv_path), exist_ok=True)
+    with open("output/quality_report.json", "w") as f:
+        json.dump(report, f, indent=4)
 
-    df.to_csv(csv_path, index=False)
 
-    print(f"Loaded {len(df)} rows to customer_analytics table and {csv_path}")
+def load(df, engine, config):
+    df.to_sql(config["output"]["table"], engine, if_exists="replace", index=False)
+
+    os.makedirs("output", exist_ok=True)
+    df.to_csv(config["output"]["csv"], index=False)
+
+    logging.info(f"Loaded {len(df)} rows")
 
 
 def main():
-    """Orchestrate the ETL pipeline: extract -> transform -> validate -> load."""
-    # TODO: Implement main orchestration
+
+    config = load_config("config.json")  # or config_product.json
 
     engine = create_engine(
         os.getenv(
@@ -170,21 +244,40 @@ def main():
         )
     )
 
-    print("Extracting...")
-    data = extract(engine)
-    print(f"  Extracted {sum(len(v) for v in data.values())} total rows")
+    start_time = datetime.now()
 
-    print("Transforming...")
-    summary = transform(data)
-    print(f"  Transformed to {len(summary)} customer summaries")
+    logging.info("Extracting...")
+    last_run = get_last_run(engine)
+    data = extract(engine, last_run, config)
 
-    print("Validating...")
-    validate(summary)
+    logging.info(f"Extracted {sum(len(v) for v in data.values())} total rows")
 
-    print("Loading...")
-    load(summary, engine, "output/customer_analytics.csv")
+    logging.info("Transforming...")
+    summary = transform(data, config)
 
-    print("ETL complete.")
+    logging.info(f"Transformed to {len(summary)} rows")
+
+    rows_processed = len(summary)
+
+    logging.info("Validating...")
+    checks = validate(summary, config)
+
+    generate_quality_report(summary, checks)
+
+    if len(summary) > 0:
+        logging.info("Loading...")
+        load(summary, engine, config)
+    else:
+        logging.info("No new data to load — skipping load step")
+
+    end_time = datetime.now()
+    execution_time = (end_time - start_time).total_seconds()
+
+    logging.info(f"Execution time: {execution_time:.2f} seconds")
+
+    log_run(engine, start_time, end_time, rows_processed, "success")
+
+    logging.info("ETL complete.")
 
 
 if __name__ == "__main__":
