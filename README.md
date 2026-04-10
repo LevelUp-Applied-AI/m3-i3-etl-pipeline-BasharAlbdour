@@ -3,7 +3,10 @@
 
 ## Overview
 
-<!-- What does this pipeline do? -->
+This ETL pipeline extracts data from a PostgreSQL database, transforms it into meaningful customer-level analytics, validates data quality, and loads the results into both a database table and a CSV file.
+
+The goal is to convert raw transactional data into structured insights such as customer revenue, order behavior, and top product categories.
+
 
 ## Setup
 
@@ -15,10 +18,11 @@
      -p 5432:5432 -v pgdata_m3_int:/var/lib/postgresql/data \
      postgres:15-alpine
    ```
-2. Load schema and data:
+2. Load schema and data using docker:
    ```bash
-   psql -h localhost -U postgres -d amman_market -f schema.sql
-   psql -h localhost -U postgres -d amman_market -f seed_data.sql
+   docker exec -i postgres-m3-int psql -U postgres -d amman_market < schema.sql
+   docker exec -i postgres-m3-int psql -U postgres -d amman_market < seed_data.sql
+
    ```
 3. Install dependencies: `pip install -r requirements.txt`
 
@@ -30,14 +34,30 @@ python etl_pipeline.py
 
 ## Output
 
-<!-- What does customer_analytics.csv contain? -->
+contains those field : 
+-customer_id
+-total_orders
+-total_revenue
+-avg_order_value
+-top_category
+-customer_name
+-city 
+#csv file path to check all data:
+   output/customer_analytics.csv
 
 ## Quality Checks
 
-<!-- What validations are performed and why? -->
+-No null customer_id or customer_name
+-total_revenue > 0
+-No duplicate customer_id
+-total_orders > 0
+#If any check fails, the pipeline stops with an error.
 
 ---
+## Summary
+   This pipeline demonstrates a complete ETL workflow: extract, transform, validate, and load clean customer analytics data.
 
+   
 ## License
 
 This repository is provided for educational use only. See [LICENSE](LICENSE) for terms.
